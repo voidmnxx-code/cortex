@@ -66,8 +66,10 @@ echo "Using $IMAGE"
 
 CID=$(docker create --platform linux/arm64 "$IMAGE" sleep 3600)
 trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-docker cp "$HOOK_LIB" "$CID":/usr/lib/libcortex-hook.so
-docker cp extra-rootfs/. "$CID":/
+# The files go in as one tar stream owned by root (docker cp of a directory would keep the owner of the
+# runner's user, and sudo and visudo refuse sudoers files that root does not own)
+tar -C extra-rootfs --owner=0 --group=0 --numeric-owner -cf - . | docker cp - "$CID":/
+tar --owner=0 --group=0 --numeric-owner --transform='s|.*|usr/lib/libcortex-hook.so|' -cf - "$HOOK_LIB" | docker cp - "$CID":/
 docker start "$CID"
 
 dx() { docker exec "$CID" "$@"; }
@@ -89,6 +91,7 @@ dx dnf -y --setopt=install_weak_deps=False upgrade --refresh
 # The one user, as in the Ubuntu image: cortex, uid 1000, home /home; root's home is /root
 dx sh -c '
 set -e
+chown 0:0 /etc/sudoers /etc/sudoers.d /etc/sudoers.d/* 2>/dev/null || true
 mkdir -p /home /root /etc/sudoers.d
 chmod 0700 /home /root
 awk -F: -v OFS=: "BEGIN{print \"root:x:0:0:root:/root:/bin/bash\"} \$1!=\"root\" && \$1!=\"cortex\" {print} END{print \"cortex:x:1000:1000:Cortex:/home:/bin/bash\"}" /etc/passwd > /etc/passwd.new && mv /etc/passwd.new /etc/passwd
