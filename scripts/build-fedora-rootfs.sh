@@ -126,7 +126,20 @@ id --version | head -1
 '
 
 # Cortex's environment points at ca-certificates.crt (the Debian name): the same bundle under it
-dx sh -c 'cp -L /etc/pki/tls/certs/ca-bundle.crt /etc/pki/tls/certs/ca-certificates.crt'
+# The minimal image has no extracted bundle: ca-certificates makes it, and the app's own bundle
+# (cacert.pem) is the fallback if that does not work in the container
+dx dnf -y --setopt=install_weak_deps=False install ca-certificates
+dx sh -c 'update-ca-trust extract || true'
+docker cp app/src/main/assets/cacert.pem "$CID":/tmp/cacert.pem
+dx sh -c '
+set -eux
+mkdir -p /etc/pki/tls/certs
+if [ ! -s /etc/pki/tls/certs/ca-bundle.crt ]; then cp /tmp/cacert.pem /etc/pki/tls/certs/ca-bundle.crt; fi
+cp -L /etc/pki/tls/certs/ca-bundle.crt /etc/pki/tls/certs/ca-certificates.crt
+chown 0:0 /etc/pki/tls/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt 2>/dev/null || true
+rm -f /tmp/cacert.pem
+ls -l /etc/ssl/certs /etc/pki/tls/certs | head -20
+'
 
 dx dnf clean all
 dx sh -c 'rm -rf /var/cache/libdnf5/* /var/cache/dnf/* /var/log/dnf5.log* /var/log/hawkey.log /tmp/* 2>/dev/null || true'
