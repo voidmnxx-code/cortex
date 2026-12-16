@@ -14,6 +14,10 @@ object BootstrapManager {
     private const val TAG = "BootstrapManager"
     const val CURRENT_BOOTSTRAP_VERSION = 12904
 
+    /** Why the last install of the base system failed (shown to the user, as the log is out of reach on a phone). */
+    @Volatile
+    var lastFailure: String? = null
+
     fun initializeFileSystem(context: Context) {
         val root = Environment.getCortexRoot(context)
         val home = Environment.getHomeDir(context)
@@ -268,7 +272,10 @@ object BootstrapManager {
      * far (0-100) while it is extracted, from the extracting thread.
      */
     fun installBootstrapFromAssets(context: Context, onProgress: ((Int) -> Unit)? = null): Boolean {
-        val assetName = findBootstrapAsset(context) ?: return false
+        val assetName = findBootstrapAsset(context) ?: run {
+            lastFailure = "the base system archive is not in the APK"
+            return false
+        }
         // The archive is read from the APK file itself first, and checked against the CRC the APK
         // records for it: on a Xiaomi phone with Android 17 the bytes AssetManager gave were damaged
         // (zstd: "corruption detected"), and the install went on with half a system. AssetManager
@@ -384,6 +391,7 @@ object BootstrapManager {
             val missing = missingEssentials(root)
             if (missing.isNotEmpty()) {
                 Log.e(TAG, "The base system is incomplete after extraction, missing: ${missing.joinToString()}")
+                lastFailure = "missing after extraction: ${missing.joinToString()}"
                 return false
             }
 
@@ -428,10 +436,13 @@ object BootstrapManager {
                 true
             } else {
                 Log.e(TAG, "Bootstrap extraction finished but dynamic linker not found!")
+                lastFailure = "dynamic linker not found after extraction"
                 false
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error extracting bootstrap from APK", e)
+            val where = e.stackTrace.firstOrNull()?.let { " at ${it.fileName}:${it.lineNumber}" } ?: ""
+            lastFailure = "${e.javaClass.simpleName}: ${e.message}$where"
             false
         } finally {
             if (tmpTar.exists()) {

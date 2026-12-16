@@ -327,11 +327,14 @@ class MainActivity : AppCompatActivity() {
                         }
                         checkAndRequestStoragePermission()
                     } else {
-                        android.widget.Toast.makeText(
-                            this,
-                            getString(R.string.bootstrap_failed),
-                            android.widget.Toast.LENGTH_LONG
-                        ).show()
+                        // A dialog, not a toast: the reason has to stay on the screen long enough to be read
+                        android.app.AlertDialog.Builder(this)
+                            .setMessage(
+                                getString(R.string.bootstrap_failed) +
+                                    (BootstrapManager.lastFailure?.let { "\n\n[$it]" } ?: "")
+                            )
+                            .setPositiveButton(android.R.string.ok, null)
+                            .show()
                     }
                 }
             }
