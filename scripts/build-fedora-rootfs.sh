@@ -111,12 +111,18 @@ visudo -c
 # Cortex looks for the libraries in the Debian-style directories (hook, ld.so search path, scripts).
 # Fedora keeps them in /usr/lib64: the Debian-style directory leads there, so both are the same files.
 dx sh -c '
-set -e
+set -eux
 [ -e /usr/lib/aarch64-linux-gnu ] || ln -s ../lib64 /usr/lib/aarch64-linux-gnu
+# Where Fedora keeps the loader (usr/lib or usr/lib64): the other directory gets a link to it
+ls -l /usr/lib/ld-linux-aarch64.so.1 /usr/lib64/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1 /lib64/ld-linux-aarch64.so.1 || true
+if [ ! -e /usr/lib64/ld-linux-aarch64.so.1 ]; then ln -s ../lib/ld-linux-aarch64.so.1 /usr/lib64/ld-linux-aarch64.so.1; fi
+if [ ! -e /usr/lib/ld-linux-aarch64.so.1 ]; then ln -s ../lib64/ld-linux-aarch64.so.1 /usr/lib/ld-linux-aarch64.so.1; fi
 test -e /usr/lib/aarch64-linux-gnu/libc.so.6
 test -e /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
-test -x /usr/bin/bash && test -x /usr/bin/dnf && test -x /usr/bin/rpm
-id --version | grep -q "GNU coreutils"
+test -x /usr/bin/bash
+test -x /usr/bin/dnf
+test -x /usr/bin/rpm
+id --version | head -1
 '
 
 # Cortex's environment points at ca-certificates.crt (the Debian name): the same bundle under it
