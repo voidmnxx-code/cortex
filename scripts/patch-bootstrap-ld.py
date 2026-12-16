@@ -209,6 +209,10 @@ def patch_tar_ld(tar_path):
                     target = m.linkname.lstrip("/")
                     rel = os.path.relpath(target, parent)
                     m.linkname = rel
+                    # A target of more than 100 characters is also kept in the PAX header 'linkpath',
+                    # which wins over the field above when the archive is read: the old absolute one
+                    # would stay (Fedora's certificate links), so it is dropped
+                    m.pax_headers.pop("linkpath", None)
                 f = tin.extractfile(m) if m.isreg() else None
                 if f and m.name == "var/lib/dpkg/status":
                     status_data = f.read().decode("utf-8", errors="replace")
