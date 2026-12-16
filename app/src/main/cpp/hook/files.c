@@ -1269,6 +1269,42 @@ int stat(const char *pathname, struct stat *statbuf) {
     return ret;
 }
 
+// ---- glob() ---------------------------------------------------------------------------------
+// glibc's glob() looks at the file system with its own internal calls (lstat, opendir), which an
+// LD_PRELOAD library cannot reach: a pattern such as /usr/lib/rpm/macros was looked up in the phone's
+// real /usr and found nothing, so rpm read none of its macro files and could not tell where its
+// database is ("no dbpath has been set"). GLOB_ALTDIRFUNC makes glob() go through functions given
+// to it: the hooked ones, which map the path. The names glob() returns stay the ones of the pattern.
+#if defined(__LP64__)
+static int cortex_glob_forward(const char *name, const char *pattern, int flags,
+                               int (*errfunc)(const char *, int), glob_t *pglob) {
+    int (*orig)(const char *, int, int (*)(const char *, int), glob_t *) =
+        (int (*)(const char *, int, int (*)(const char *, int), glob_t *))dlsym(RTLD_NEXT, name);
+    if (!orig) {
+        errno = ENOSYS;
+        return GLOB_NOSPACE;
+    }
+    if (pglob && !(flags & GLOB_ALTDIRFUNC)) {
+        flags |= GLOB_ALTDIRFUNC;
+        pglob->gl_opendir = (void *(*)(const char *))opendir;
+        pglob->gl_readdir = (struct dirent *(*)(void *))readdir;
+        pglob->gl_closedir = (void (*)(void *))closedir;
+        pglob->gl_lstat = lstat;
+        pglob->gl_stat = stat;
+    }
+    return orig(pattern, flags, errfunc, pglob);
+}
+
+int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob) {
+    return cortex_glob_forward("glob", pattern, flags, errfunc, pglob);
+}
+
+// (on 64-bit systems glob64 has the same layout and the same callbacks)
+int glob64(const char *pattern, int flags, int (*errfunc)(const char *, int), glob64_t *pglob) {
+    return cortex_glob_forward("glob64", pattern, flags, errfunc, (glob_t *)pglob);
+}
+#endif
+
 // ---- the size lstat() reports for a link ---------------------------------------------------
 // The size of a link is the length of its target, and the hook reports it as readlink() returns
 // the target: rewritten. Finding that out read the link a second time, on every lstat() of a link
