@@ -84,6 +84,10 @@ fastestmirror=True
 max_parallel_downloads=3
 EOF'
 
+# dnf finds the release number by asking rpm's database; on the phone that did not work and the
+# repository addresses kept a literal $releasever (404). A variable file settles it.
+dx sh -c "mkdir -p /etc/dnf/vars && printf '%s\\n' '${FEDORA_RELEASE}' > /etc/dnf/vars/releasever"
+
 dx dnf -y --setopt=install_weak_deps=False install sudo gawk nano less hostname which findutils \
     shadow-utils passwd procps-ng ncurses
 dx dnf -y --setopt=install_weak_deps=False upgrade --refresh
