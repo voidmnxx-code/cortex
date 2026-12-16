@@ -41,7 +41,8 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            // Fedora has no 32-bit ARM release: arm64 only
+            include("arm64-v8a")
             isUniversalApk = false
         }
     }

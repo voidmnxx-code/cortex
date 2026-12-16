@@ -33,9 +33,10 @@ object BootstrapManager {
         // configure (the extraction runs this again when it is done).
         if (!File(root, "usr/bin/bash").exists()) return
 
+        val dpkgSystem = isDpkgSystem(root)
         ensureRootTools(root, context)
         ensureBrowserOpener(root, context)
-        ShellScriptsInstaller.ensureAptAutoUpdate(root, context)
+        if (dpkgSystem) ShellScriptsInstaller.ensureAptAutoUpdate(root, context)
 
         // ~/.profile and ~/.bashrc are the user's own files (created once from /etc/skel, see
         // ShellProfile). Cortex's environment lives in /etc/profile.d, never in the user's files.
@@ -56,22 +57,26 @@ object BootstrapManager {
 
         ensureHookLibrary(context, root)
         updateDnsConfiguration(context, root)
-        cleanupAptArtifacts(root)
-        ensureAptSandbox(root)
-        ensureDpkgTables(root)
+        if (dpkgSystem) {
+            cleanupAptArtifacts(root)
+            ensureAptSandbox(root)
+            ensureDpkgTables(root)
+        }
         ensureLocale(root)
         ensureHosts(root)
         ensureNsswitch(root)
         ensureCaCertificates(root, context)
-        ensureKeyrings(root, context)
+        if (dpkgSystem) ensureKeyrings(root, context)
         ensurePasswd(root, home)
         ensureReloadScripts(root, home, context)
         updateTimezone(context, root)
 
         removeOldStorageLink(root, home)
 
-        File(root, "var/cache/apt/archives/partial").mkdirs()
-        File(root, "var/lib/apt/lists/partial").mkdirs()
+        if (dpkgSystem) {
+            File(root, "var/cache/apt/archives/partial").mkdirs()
+            File(root, "var/lib/apt/lists/partial").mkdirs()
+        }
         File(root, "tmp").mkdirs()
         listOf("boot", "media", "mnt", "srv", "opt").forEach {
             val d = File(root, it)
@@ -139,6 +144,12 @@ object BootstrapManager {
         }
     }
 
+    /**
+     * Whether the base system is a Debian/Ubuntu one (dpkg and apt). The Fedora base system has rpm
+     * and dnf instead, and none of apt's or dpkg's files and settings are made for it.
+     */
+    internal fun isDpkgSystem(root: File): Boolean = File(root, "usr/bin/dpkg").exists()
+
     fun hasDynamicLinker(root: File): Boolean {
         return ElfLinkerPatcher.hasDynamicLinker(root)
     }
@@ -154,11 +165,17 @@ object BootstrapManager {
      */
     internal fun missingEssentials(root: File): List<String> {
         val missing = mutableListOf<String>()
-        for (path in listOf("usr/bin/bash", "usr/bin/apt", "usr/bin/dpkg")) {
-            if (!File(root, path).exists()) missing += path
+        if (!File(root, "usr/bin/bash").exists()) missing += "usr/bin/bash"
+        if (isDpkgSystem(root)) {
+            for (path in listOf("usr/bin/apt", "usr/bin/dpkg")) {
+                if (!File(root, path).exists()) missing += path
+            }
+            val status = File(root, "var/lib/dpkg/status")
+            if (!status.isFile || status.length() == 0L) missing += "var/lib/dpkg/status"
+        } else if (!File(root, "usr/bin/rpm").exists() || !File(root, "usr/bin/dnf").exists()) {
+            // an rpm system (Fedora): dnf and rpm take the place of apt and dpkg
+            missing += "usr/bin/dnf or usr/bin/rpm"
         }
-        val status = File(root, "var/lib/dpkg/status")
-        if (!status.isFile || status.length() == 0L) missing += "var/lib/dpkg/status"
         val archDirs = listOf("usr/lib/aarch64-linux-gnu", "usr/lib/arm-linux-gnueabihf")
         for (lib in listOf("libc.so.6", "libtinfo.so.6")) {
             // exists() follows the link (libtinfo.so.6 -> libtinfo.so.6.4): a dangling one counts as missing
@@ -172,7 +189,7 @@ object BootstrapManager {
         val root = Environment.getCortexRoot(context)
         // A system that an earlier version marked installed although its extraction stopped half way
         // (1.27.1 on some phones) counts as not installed: it is extracted again
-        return File(root, "usr/bin/apt").exists() && File(root, "usr/bin/bash").exists() &&
+        return File(root, "usr/bin/bash").exists() &&
             hasDynamicLinker(root) && File(root, ".cortex_version").exists() && missingEssentials(root).isEmpty()
     }
 
@@ -195,21 +212,23 @@ object BootstrapManager {
         val started = android.os.SystemClock.uptimeMillis()
         try {
             ensureHookLibrary(context, root)
-            restoreGpgv(root)
-            ensureKeyrings(root, context)
-            ensureAptSandbox(root)
-            ensureUbuntuSources(root)
-            cleanupAptArtifacts(root)
-            // Package lists of an older release may be partial or corrupted: apt fetches them
-            // again. Not while apt runs.
-            FileLocks.tryLock(AptConfigurator.aptLockFiles(root))?.use {
-                File(root, "var/lib/apt/lists").listFiles()?.forEach { f ->
-                    // Also compressed ones (_Packages.lz4 with Acquire::GzipIndexes)
-                    if (f.isFile && (f.name.endsWith("_Packages") || f.name.contains("_Packages."))) {
-                        f.delete()
+            if (isDpkgSystem(root)) {
+                restoreGpgv(root)
+                ensureKeyrings(root, context)
+                ensureAptSandbox(root)
+                ensureUbuntuSources(root)
+                cleanupAptArtifacts(root)
+                // Package lists of an older release may be partial or corrupted: apt fetches them
+                // again. Not while apt runs.
+                FileLocks.tryLock(AptConfigurator.aptLockFiles(root))?.use {
+                    File(root, "var/lib/apt/lists").listFiles()?.forEach { f ->
+                        // Also compressed ones (_Packages.lz4 with Acquire::GzipIndexes)
+                        if (f.isFile && (f.name.endsWith("_Packages") || f.name.contains("_Packages."))) {
+                            f.delete()
+                        }
                     }
+                    File(root, "var/lib/apt/lists/partial").listFiles()?.forEach { it.delete() }
                 }
-                File(root, "var/lib/apt/lists/partial").listFiles()?.forEach { it.delete() }
             }
             ensureMachineId(root)
             // The system users and groups (a package's scripts need them): before the installation is
@@ -301,11 +320,12 @@ object BootstrapManager {
             }
 
             // Pre-create usr directories and UsrMerge symlinks
+            // Fedora's layout: /usr/sbin is a link to /usr/bin (the archive makes it), so it is not
+            // made a directory here, and /lib64 leads to /usr/lib64, where the libraries are
             File(root, "usr/bin").mkdirs()
-            File(root, "usr/sbin").mkdirs()
             File(root, "usr/lib").mkdirs()
             File(root, "usr/lib64").mkdirs()
-            mapOf("bin" to "usr/bin", "sbin" to "usr/sbin", "lib" to "usr/lib", "lib64" to "usr/lib").forEach { (link, target) ->
+            mapOf("bin" to "usr/bin", "sbin" to "usr/sbin", "lib" to "usr/lib", "lib64" to "usr/lib64").forEach { (link, target) ->
                 val linkFile = File(root, link)
                 if (!linkFile.exists()) {
                     try {
@@ -377,21 +397,25 @@ object BootstrapManager {
             // (a link in it is removed as a link, never followed)
             org.cortex.terminal.documents.DocumentPaths.deleteTree(File(root, "home/ubuntu"))
 
-            ensureUbuntuSources(root)
+            if (isDpkgSystem(root)) {
+                ensureUbuntuSources(root)
 
-            // Ensure dpkg status file exists
-            val statusFile = File(root, "var/lib/dpkg/status")
-            statusFile.parentFile?.mkdirs()
-            if (!statusFile.exists()) {
-                statusFile.createNewFile()
+                // Ensure dpkg status file exists
+                val statusFile = File(root, "var/lib/dpkg/status")
+                statusFile.parentFile?.mkdirs()
+                if (!statusFile.exists()) {
+                    statusFile.createNewFile()
+                }
             }
 
             // Hook library, DNS, users, apt, certificates, keyrings, the user's dotfiles, Cortex's
             // tools...: the same steps every start checks.
             initializeFileSystem(context)
 
-            File(root, "var/lib/apt/lists/partial").mkdirs()
-            File(root, "var/cache/apt/archives/partial").mkdirs()
+            if (isDpkgSystem(root)) {
+                File(root, "var/lib/apt/lists/partial").mkdirs()
+                File(root, "var/cache/apt/archives/partial").mkdirs()
+            }
 
             // Mark bootstrap version only if dynamic linker is present and functional
             if (hasDynamicLinker(root)) {
@@ -505,6 +529,9 @@ object BootstrapManager {
      * Unpacks about 17 MB, so call it from a background thread.
      */
     fun ensureDevPackages(context: Context, root: File) {
+        // The overlays are .deb packages for dpkg's database; Fedora's development packages
+        // come in a later step of the port
+        if (!isDpkgSystem(root)) return
         for (spec in listOf(DevPackages.DEV, DevPackages.RUNTIME)) {
             val outcome = DevPackages.ensureInstalled(
                 spec = spec,
@@ -765,10 +792,12 @@ object BootstrapManager {
     }
 
     fun ensureAptSandbox(root: File) {
+        if (!isDpkgSystem(root)) return
         AptConfigurator.ensureAptSandbox(root)
     }
 
     fun ensureUbuntuSources(root: File) {
+        if (!isDpkgSystem(root)) return
         AptConfigurator.ensureUbuntuSources(root)
     }
 

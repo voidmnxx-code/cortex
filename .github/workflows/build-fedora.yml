@@ -1,0 +1,196 @@
+name: Build Cortex (Fedora)
+
+# Builds a signed release APK (64-bit ARM) whose base system is Fedora.
+# Run it by hand: Actions -> "Build Cortex (Fedora)" -> Run workflow.
+#
+# Needs four repository secrets (Settings -> Secrets and variables -> Actions):
+#   RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD
+
+on:
+  workflow_dispatch:
+    inputs:
+      fedora_release:
+        description: "Fedora release of the base system (44 has glibc 2.43, the one the hook library is tested against)"
+        type: string
+        default: "44"
+
+permissions:
+  contents: read
+
+jobs:
+  hook:
+    name: Build the hook library
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the cross compiler
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu
+
+      - name: Build libcortex-hook (arm64)
+        run: |
+          set -euo pipefail
+          mkdir -p hook-libs
+          # The code that is added to static Go programs, which the hook carries
+          scripts/build-gosys.sh
+          aarch64-linux-gnu-gcc -std=gnu11 -shared -fPIC -O3 -fno-delete-null-pointer-checks -Wall -Wno-nonnull-compare -Wl,-z,max-page-size=16384 -Wl,-Bsymbolic-functions -o hook-libs/libcortex-hook-arm64.so app/src/main/cpp/cortex-hook.c -ldl
+          echo "Checking the glibc version the hook needs..."
+          if readelf -V hook-libs/libcortex-hook-arm64.so | grep -E "GLIBC_2\.(4[4-9]|[5-9][0-9])"; then
+            echo "ERROR: the hook needs a glibc newer than 2.43"
+            exit 1
+          fi
+          echo "The hook needs glibc 2.43 or older: it fits Fedora 44."
+
+      - name: Keep the hook library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hook-libs
+          path: hook-libs/libcortex-hook-arm64.so
+          if-no-files-found: error
+          retention-days: 3
+
+  rootfs:
+    name: Build the Fedora base system
+    needs: hook
+    # A 64-bit ARM runner: Fedora's own arm64 programs run natively, no emulator
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Get the hook library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hook-libs
+          path: hook-libs
+
+      - name: Build the base system
+        env:
+          FEDORA_RELEASE: ${{ inputs.fedora_release }}
+        run: bash scripts/build-fedora-rootfs.sh
+
+      - name: Patch the dynamic linker and libc for Android's seccomp filter
+        run: python3 scripts/patch-bootstrap-ld.py
+
+      - name: Compress with zstd
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zstd
+          # Level 19 keeps the window at 8 MB, which is what the app's decoder needs as memory
+          zstd -19 -T0 -q --rm -f app/src/main/assets/bootstrap-arm64.tar -o app/src/main/assets/bootstrap-arm64.tar.zst
+          zstd -q -t app/src/main/assets/bootstrap-arm64.tar.zst
+          ls -lh app/src/main/assets/bootstrap-arm64.tar.zst
+
+      - name: Keep the base system
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bootstrap-fedora
+          path: |
+            app/src/main/assets/bootstrap-arm64.tar.zst
+            app/src/main/assets/cacert.pem
+          if-no-files-found: error
+          retention-days: 3
+
+  apk:
+    name: Build and sign the APK
+    needs: [hook, rootfs]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the signing secrets
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in RELEASE_KEYSTORE_BASE64 RELEASE_STORE_PASSWORD RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD; do
+            if [ -z "${!v:-}" ]; then
+              echo "ERROR: the repository secret $v is not set (Settings -> Secrets and variables -> Actions)"
+              exit 1
+            fi
+          done
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > app/cortex-release.keystore
+          chmod 0600 app/cortex-release.keystore
+          keytool -list -keystore app/cortex-release.keystore -storepass "$RELEASE_STORE_PASSWORD" -alias "$RELEASE_KEY_ALIAS" >/dev/null
+          echo "The signing key opens."
+
+      - name: Get the hook library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hook-libs
+          path: downloaded/hook-libs
+
+      - name: Get the base system
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bootstrap-fedora
+          path: downloaded/bootstrap-fedora
+
+      - name: Put them into the app's assets
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/assets
+          find downloaded -type f
+          cp downloaded/hook-libs/libcortex-hook-arm64.so app/src/main/assets/libcortex-hook-arm64.so
+          cp "$(find downloaded/bootstrap-fedora -name bootstrap-arm64.tar.zst | head -n 1)" app/src/main/assets/bootstrap-arm64.tar.zst
+          cp "$(find downloaded/bootstrap-fedora -name cacert.pem | head -n 1)" app/src/main/assets/cacert.pem
+          ls -lh app/src/main/assets | head -30
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+
+      - name: Install Android NDK and CMake
+        run: |
+          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$PATH
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+
+      - name: Build the release APK
+        env:
+          RELEASE_STORE_FILE: app/cortex-release.keystore
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --build-cache --parallel --stacktrace
+
+      - name: Check the APK
+        run: |
+          set -euo pipefail
+          APK=$(find app/build/outputs/apk/release -name "*arm64-v8a*.apk" | head -n 1)
+          test -n "$APK" || { echo "ERROR: no arm64 release APK"; exit 1; }
+          APKSIGNER=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n 1)/apksigner
+          CERT=$("$APKSIGNER" verify --verbose --print-certs "$APK")
+          echo "$CERT" | head -20
+          if echo "$CERT" | grep -qi "Android Debug"; then echo "ERROR: signed with a debug key"; exit 1; fi
+          unzip -l "$APK" | grep -E "assets/(bootstrap-arm64\.tar\.zst|libcortex-hook-arm64\.so)"
+          unzip -v "$APK" | grep "assets/bootstrap-arm64.tar.zst" | grep -q " Stored " || { echo "ERROR: the base system is compressed again in the APK"; exit 1; }
+          mkdir -p release-apks
+          cp "$APK" release-apks/Cortex-Fedora-arm64-v8a.apk
+          sha256sum release-apks/Cortex-Fedora-arm64-v8a.apk | tee release-apks/SHA256SUMS.txt
+          ls -lh release-apks
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Cortex-Fedora-apk
+          path: release-apks/*
+          if-no-files-found: error
+          retention-days: 30
